@@ -108,7 +108,8 @@ const state = {
   readingProgress: readSavedReadingProgress(),
   categoryCoverEditor: "",
   search: "",
-  view: "home"
+  view: "home",
+  openingComicFolderId: ""
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -930,13 +931,29 @@ function imagePreview(src, width = 420) {
   }
 }
 
-function seriesTitleFor(comic) {
-  const normalizeSeriesText = (value) => String(value || "")
+function normalizeSeriesText(value) {
+  return String(value || "")
     .normalize("NFKC")
     .replace(/&#0*124;|&vert;|&VerticalLine;/giu, "|")
     .replace(/(?:\.|…|‥|⋯){2,}/gu, "……")
     .replace(/[~～]/gu, "〜")
     .replace(/_/gu, " ");
+}
+
+function stripLeadingEventNotes(value) {
+  let text = String(value || "").trim();
+  for (let index = 0; index < 4; index += 1) {
+    const next = text
+      .replace(/^[（(]\s*(?:C|COMIC\s*MARKET|COMITIA|例大祭|コミティア|サンクリ|SC|歌姫庭園|砲雷撃戦|にょそけっと|ふたけっと|プリコネ大百科|COMIC1(?:☆|★)?|こみトレ)\s*[-_\s]*\d{1,4}(?:\.\d+)?\s*[）)]\s*/iu, "")
+      .replace(/^[（(]\s*\d{1,4}(?:\.\d+)?\s*[）)]\s+(?=[【\[])/u, "")
+      .trim();
+    if (next === text) break;
+    text = next;
+  }
+  return text;
+}
+
+function seriesTitleFor(comic) {
   const title = normalizeSeriesText(comic?.title).trim();
   if (!title) return "";
   const cleaned = title
@@ -962,7 +979,7 @@ function seriesTitleFor(comic) {
     }
     return text;
   };
-  const workTitle = stripTrailingBracketNotes(stripLeadingBracketNotes(cleaned));
+  const workTitle = stripTrailingBracketNotes(stripLeadingBracketNotes(stripLeadingEventNotes(cleaned)));
   const normalizeBase = (value) => value
     .normalize("NFKC")
     .replace(/&#0*124;|&vert;|&VerticalLine;/giu, "|")
@@ -975,6 +992,9 @@ function seriesTitleFor(comic) {
     .split(/[〜]/u)[0]
     .replace(/\s*[【\[\(（]\s*\d{1,4}(?:\.\d+)?\s*[-–—~〜～]\s*\d{1,4}(?:\.\d+)?\s*[\]】\)）]\s*$/u, "")
     .replace(/\s*(?:前日譚|前日谈)\s*$/iu, "")
+    .replace(/\s*(?:終章|终章|最終章|最终章)\s*$/iu, "")
+    .replace(/\s*(?:上巻|中巻|下巻|上卷|中卷|下卷|上|中|下)\s*$/iu, "")
+    .replace(/(?<![A-Za-z])\s*(?:[IVX]{1,6})\s*$/iu, "")
     .replace(/([話话])\s+([青月])$/u, "$1$2")
     .replace(/^(.{2,30}?)\d{1,4}(?:\.\d+)?[。.].*$/u, "$1")
     .replace(/^子作り実習科目$/u, "子作り実施科目")
@@ -1005,10 +1025,7 @@ function seriesTitleFor(comic) {
 }
 
 function seriesAuthorKeyFor(comic) {
-  const title = String(comic?.title || "")
-    .normalize("NFKC")
-    .replace(/_/gu, " ")
-    .trim();
+  const title = stripLeadingEventNotes(normalizeSeriesText(comic?.title)).trim();
   const authorText = (() => {
     const first = title.match(/^[【\[]\s*([^\]】]+?)\s*[】\]]\s*/u);
     if (!first) return "";
@@ -1040,6 +1057,12 @@ function canonicalSeriesTitle(title) {
   }
   if (normalized.includes("出張編集部に行った日から妻の様子が")) {
     return "出張編集部に行った日から妻の様子が";
+  }
+  if (/^ケガレボシ(?:[・･].*|ノカケラタチ.*)?$/u.test(normalized)) {
+    return "ケガレボシ";
+  }
+  if (/^夏が終わるまで(?:\s+.*|\+CG特典.*)?$/u.test(normalized)) {
+    return "夏が終わるまで";
   }
   return normalized;
 }
@@ -1152,6 +1175,7 @@ function buildCollectionItems(comics) {
     const category = comic.category || "未分类";
     const parts = categoryParts(category);
     const seriesTitle = seriesTitleFor(comic);
+    const canonicalTitle = canonicalSeriesTitle(seriesTitle);
     const seriesKey = adaptiveSeriesKeys.get(comic.id) || seriesKeyFor(comic);
     const matchingFolderCategory = parts.length === 1
       ? folderGroups.get(collectionKeyFor(parts[0], comic.title))
@@ -1163,7 +1187,7 @@ function buildCollectionItems(comics) {
         ? categoryParts(matchingFolderCategory)
         : parts;
     const folderCategory = folderParts.join(" / ");
-    const title = hasFolderGroup ? folderParts[folderParts.length - 1] : seriesTitle;
+    const title = hasFolderGroup ? folderParts[folderParts.length - 1] : canonicalTitle;
     const key = hasFolderGroup
       ? collectionKeyFor(folderCategory, `folder:${folderCategory}`)
       : collectionKeyFor("series", seriesKey);
@@ -2973,8 +2997,16 @@ elements.comicDetail.addEventListener("click", async (event) => {
       event.preventDefault();
       const comic = getSelectedComic();
       if (!comic) return;
-      await api(`/api/comics/${encodeURIComponent(comic.id)}/open-folder`, { method: "POST" });
-      setStatus("已在文件管理器中打开漫画目录", "ok");
+      if (state.openingComicFolderId === comic.id) return;
+      state.openingComicFolderId = comic.id;
+      openComicFolderButton.disabled = true;
+      try {
+        await api(`/api/comics/${encodeURIComponent(comic.id)}/open-folder`, { method: "POST" });
+        setStatus("已在文件管理器中打开漫画目录", "ok");
+      } finally {
+        if (state.openingComicFolderId === comic.id) state.openingComicFolderId = "";
+        openComicFolderButton.disabled = false;
+      }
       return;
     }
     if (openMoveComicButton) {

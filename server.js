@@ -16,6 +16,8 @@ const THUMB_DIR = path.join(DATA_DIR, "thumbs");
 const TOOLS_DIR = path.join(ROOT, "tools");
 const FOLDER_PICKER_SOURCE = path.join(TOOLS_DIR, "ComicFolderPicker.cs");
 const FOLDER_PICKER_EXE = path.join(TOOLS_DIR, "ComicFolderPicker.exe");
+const EXPLORER_REVEAL_SOURCE = path.join(TOOLS_DIR, "ExplorerRevealHelper.cs");
+const EXPLORER_REVEAL_EXE = path.join(TOOLS_DIR, "ExplorerRevealHelper.exe");
 const APP_ICON_FILE = path.join(ROOT, "assets", "favicon.ico");
 const INDEX_VERSION = 4;
 
@@ -38,6 +40,7 @@ const mimeTypes = {
 let indexCache = null;
 let scanPromise = null;
 let knownScanDirectories = new Set();
+let lastExplorerReveal = { path: "", time: 0 };
 let scanProgress = {
   active: false,
   phase: "idle",
@@ -381,6 +384,27 @@ async function ensureFolderPicker() {
   return FOLDER_PICKER_EXE;
 }
 
+async function ensureExplorerRevealHelper() {
+  const [sourceStat, exeStat] = await Promise.all([
+    fs.stat(EXPLORER_REVEAL_SOURCE).catch(() => null),
+    fs.stat(EXPLORER_REVEAL_EXE).catch(() => null)
+  ]);
+  if (!sourceStat?.isFile()) throw new Error("Explorer reveal helper source was not found");
+  if (exeStat?.isFile() && exeStat.mtimeMs >= sourceStat.mtimeMs) return EXPLORER_REVEAL_EXE;
+
+  const compiler = await findCSharpCompiler();
+  if (!compiler) throw new Error("C# compiler was not found, cannot build Explorer reveal helper");
+  const compileArgs = [
+    "/nologo",
+    "/target:winexe",
+    "/optimize+",
+    `/out:${EXPLORER_REVEAL_EXE}`,
+    EXPLORER_REVEAL_SOURCE
+  ];
+  await runProcess(compiler, compileArgs, { windowsHide: true, timeout: 120000 });
+  return EXPLORER_REVEAL_EXE;
+}
+
 async function selectDirectory(initialDir = "") {
   if (process.platform !== "win32") {
     throw new Error("Directory picker is only available on Windows in this local build");
@@ -407,7 +431,30 @@ async function openFolderInExplorer(targetPath) {
     throw new Error("Opening folders is only available on Windows");
   }
   const resolved = path.resolve(targetPath);
-  await fs.stat(resolved);
+  const stat = await fs.stat(resolved);
+  if (!stat.isDirectory() && !stat.isFile()) {
+    throw new Error("Target path is not a file or directory");
+  }
+  const now = Date.now();
+  if (lastExplorerReveal.path === resolved && now - lastExplorerReveal.time < 1500) {
+    return { path: resolved, activation: "deduped" };
+  }
+  lastExplorerReveal = { path: resolved, time: now };
+
+  try {
+    const helperPath = await ensureExplorerRevealHelper();
+    const helper = spawn(helperPath, [resolved], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true
+    });
+    helper.on("error", () => {});
+    helper.unref();
+    return { path: resolved, activation: "native-helper" };
+  } catch (error) {
+    console.warn(`Explorer reveal helper unavailable, falling back to explorer.exe: ${error.message}`);
+  }
+
   const args = ["/select,", resolved];
   const child = spawn("explorer.exe", args, {
     detached: true,
@@ -415,7 +462,7 @@ async function openFolderInExplorer(targetPath) {
     windowsHide: false
   });
   child.unref();
-  return { path: resolved };
+  return { path: resolved, activation: "shell-fallback" };
 }
 
 
@@ -1293,7 +1340,7 @@ async function handleApi(req, res, url) {
       return;
     }
     const result = await openFolderInExplorer(comicDir);
-    sendJson(res, 200, { opened: true, path: result.path });
+    sendJson(res, 200, { opened: true, path: result.path, activation: result.activation });
     return;
   }
 
