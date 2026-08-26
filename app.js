@@ -6,7 +6,7 @@ const SEARCH_RESULT_PAGE_SIZE = 15;
 const CATEGORY_PREVIEW_SIZE = 10;
 const CATEGORY_PAGE_SIZE = 15;
 const RANKING_PAGE_SIZE = 50;
-const HOME_RECOMMENDATION_SIZE = 5;
+const HOME_RECOMMENDATION_SIZE = 6;
 const HOME_LAYOUT_VERSION = 2;
 const READER_SCROLL_WINDOW = 8;
 const LIBRARY_VIEW_STORAGE_KEY = "comicLibraryView";
@@ -103,6 +103,7 @@ const state = {
   libraryRoot: "",
   libraryRoots: [],
   rootModes: {},
+  accessMode: "local",
   libraryLoaded: false,
   categoryCovers: readSavedCategoryCovers(),
   readingProgress: readSavedReadingProgress(),
@@ -113,6 +114,10 @@ const state = {
 };
 
 const $ = (selector) => document.querySelector(selector);
+
+if ("scrollRestoration" in history) {
+  history.scrollRestoration = "manual";
+}
 
 const elements = {
   addDirectoryButton: $("#addDirectoryButton"),
@@ -202,6 +207,7 @@ let readerKeyboardScrollFrame = 0;
 let readerKeyboardScrollDirection = 0;
 let readerKeyboardScrollLastTime = 0;
 let libraryPageBeforeSearch = state.libraryPage;
+let libraryReturnScrollPosition = null;
 let reloadLibraryAfterBackgroundSync = false;
 let homeRerollVersion = 0;
 let dataVersion = 0;
@@ -463,6 +469,37 @@ function categoryParts(category) {
     .filter(Boolean);
 }
 
+const NON_SERIES_FOLDER_NAMES = new Set([
+  "3d",
+  "ai",
+  "cosplay",
+  "futa",
+  "kami",
+  "ntr",
+  "ol",
+  "未知",
+  "修女",
+  "全彩",
+  "百合",
+  "纯爱",
+  "純愛",
+  "催眠",
+  "动漫",
+  "動漫",
+  "二游",
+  "二遊",
+  "韩漫",
+  "韓漫",
+  "横屏",
+  "橫屏",
+  "姐系",
+  "母系"
+]);
+
+function isNonSeriesFolderName(value) {
+  return NON_SERIES_FOLDER_NAMES.has(String(value || "").normalize("NFKC").trim().toLocaleLowerCase());
+}
+
 function categoryFilterOptions() {
   if (derivedCache.categoryVersion !== dataVersion) {
     const categories = new Set();
@@ -564,6 +601,14 @@ function filteredComicsBase() {
 
 function filteredComics() {
   return filteredComicsBase().filter((comic) => comicMatchesPageFilter(comic));
+}
+
+function isMobileLibraryLayout() {
+  return window.matchMedia?.("(max-width: 560px)").matches || window.innerWidth <= 560;
+}
+
+function evenMobilePageSize(pageSize) {
+  return isMobileLibraryLayout() && pageSize % 2 === 1 ? pageSize + 1 : pageSize;
 }
 
 function groupComicsByCategory(comics) {
@@ -813,7 +858,21 @@ function syncThemeToggleIcon() {
   elements.themeToggle.setAttribute("aria-label", elements.themeToggle.title);
 }
 
+function jumpToTop() {
+  document.documentElement.style.scrollBehavior = "auto";
+  document.body.style.scrollBehavior = "auto";
+  window.scrollTo({ left: 0, top: 0, behavior: "auto" });
+}
+
+function syncReaderTopbarHeight() {
+  const topbarHeight = state.controlsOpen && elements.readerTopbar
+    ? Math.ceil(elements.readerTopbar.getBoundingClientRect().height)
+    : 0;
+  document.documentElement.style.setProperty("--reader-topbar-height", `${topbarHeight}px`);
+}
+
 function setView(view) {
+  const previousView = state.view;
   state.view = view;
   document.body.classList.toggle("reader-active", view === "reader");
   document.documentElement.classList.toggle("reader-active-root", view === "reader");
@@ -828,7 +887,17 @@ function setView(view) {
     link.classList.toggle("active", link.dataset.viewLink === view);
   });
   renderCurrentView();
-  if (view !== "reader") window.scrollTo(0, 0);
+  syncReaderTopbarHeight();
+  if (view !== "reader") {
+    if (previousView === view) {
+      return;
+    }
+    if (view === "library" && ["detail", "reader"].includes(previousView) && libraryReturnScrollPosition) {
+      restoreScrollPosition(libraryReturnScrollPosition);
+    } else {
+      jumpToTop();
+    }
+  }
 }
 
 function routeHash(view, params = {}) {
@@ -1046,6 +1115,7 @@ function seriesAuthorKeyFor(comic) {
 function canonicalSeriesTitle(title) {
   const normalized = String(title || "")
     .normalize("NFKC")
+    .replace(/[♡♥❤💕💖💗💘💝]/gu, "")
     .replace(/(?:コ[○◯〇]?ティア|同人イベントの)出張編集部に行った日から妻の様子が/gu, "出張編集部に行った日から妻の様子が")
     .replace(/\s+/g, " ")
     .trim();
@@ -1167,6 +1237,7 @@ function buildCollectionItems(comics) {
   comics.forEach((comic) => {
     const parts = categoryParts(comic.category || "未分类");
     if (parts.length < 2) return;
+    if (isNonSeriesFolderName(parts[1])) return;
     const folderCategory = parts.slice(0, 2).join(" / ");
     folderGroups.set(collectionKeyFor(parts[0], parts[1]), folderCategory);
   });
@@ -1180,7 +1251,7 @@ function buildCollectionItems(comics) {
     const matchingFolderCategory = parts.length === 1
       ? folderGroups.get(collectionKeyFor(parts[0], comic.title))
       : "";
-    const hasFolderGroup = parts.length > 1 || Boolean(matchingFolderCategory);
+    const hasFolderGroup = (parts.length > 1 && !isNonSeriesFolderName(parts[1])) || Boolean(matchingFolderCategory);
     const folderParts = parts.length > 1
       ? parts.slice(0, 2)
       : matchingFolderCategory
@@ -1672,7 +1743,8 @@ function renderLibrary() {
     : isAllCategory
       ? `${list.length} 本漫画`
       : `分类：${state.activeCategory} · ${list.length} 本漫画`;
-  const pageSize = isSearchResult ? SEARCH_RESULT_PAGE_SIZE : isTagResult ? TAG_RESULT_PAGE_SIZE : isAllCategory ? LIBRARY_PAGE_SIZE : CATEGORY_PAGE_SIZE;
+  const basePageSize = isSearchResult ? SEARCH_RESULT_PAGE_SIZE : isTagResult ? TAG_RESULT_PAGE_SIZE : isAllCategory ? LIBRARY_PAGE_SIZE : CATEGORY_PAGE_SIZE;
+  const pageSize = evenMobilePageSize(basePageSize);
   const shouldPaginate = true;
   const totalPages = Math.max(1, Math.ceil(displayList.length / pageSize));
   state.libraryPage = Math.max(1, Math.min(state.libraryPage, totalPages));
@@ -1735,7 +1807,7 @@ function renderLibrary() {
     </section>
   `).join("") || emptyBlock("没有匹配结果", "换个关键词、标签或分类试试。");
 
-  elements.libraryPager.innerHTML = !isAllCategory && displayList.length > CATEGORY_PAGE_SIZE
+  elements.libraryPager.innerHTML = !isAllCategory && displayList.length > pageSize
     ? pagerHtml({ current: state.libraryPage, total: totalPages, target: "library" })
     : "";
 }
@@ -2091,6 +2163,7 @@ function renderReader() {
   elements.pageSelect.value = String(state.pageIndex);
   elements.slideReader.classList.toggle("controls-open", state.controlsOpen);
   elements.slideReader.classList.toggle("reader-night", state.readerNight);
+  requestAnimationFrame(syncReaderTopbarHeight);
   elements.readerThemeToggle.textContent = state.readerNight ? "☾" : "☀";
   elements.autoToggle.textContent = state.autoPlay
     ? state.mode === "scroll"
@@ -2248,6 +2321,12 @@ function restoreScrollPosition(position) {
     const maxY = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
     window.scrollTo(position.x || 0, Math.min(position.y || 0, maxY));
   });
+}
+
+function rememberLibraryScrollPosition() {
+  if (state.view === "library") {
+    libraryReturnScrollPosition = captureScrollPosition();
+  }
 }
 
 function openReaderModal(modal) {
@@ -2422,6 +2501,7 @@ function renderRootList() {
 }
 
 async function openComic(id) {
+  rememberLibraryScrollPosition();
   if (state.selectedComicId !== id) completedComicId = "";
   state.selectedComicId = id;
   persistSelectedComic();
@@ -2429,12 +2509,16 @@ async function openComic(id) {
   state.detailPage = 1;
   state.readerScrollEnd = READER_SCROLL_WINDOW;
   history.pushState({ comicId: id }, "", routeHash("detail", { id }));
+  jumpToTop();
   setView("detail");
+  jumpToTop();
   await ensureComicPages(id);
   renderDetail();
+  jumpToTop();
 }
 
 function openCollection(key) {
+  rememberLibraryScrollPosition();
   state.selectedCollectionKey = key;
   persistSelectedCollection();
   state.selectedComicId = "";
@@ -2450,6 +2534,7 @@ async function loadLibrary({ refresh = false, preserveScroll = false } = {}) {
   state.libraryRoot = data.libraryRoot || "";
   state.libraryRoots = data.libraryRoots || (state.libraryRoot ? [state.libraryRoot] : []);
   state.rootModes = data.rootModes || {};
+  state.accessMode = data.accessMode === "lan" ? "lan" : "local";
   state.comics = data.comics || [];
   state.libraryLoaded = true;
   state.meta = data.metadata || {};
@@ -2538,6 +2623,7 @@ async function syncLibrary() {
     state.libraryRoot = data.libraryRoot || "";
     state.libraryRoots = data.libraryRoots || [];
     state.rootModes = data.rootModes || {};
+    state.accessMode = data.accessMode === "lan" ? "lan" : state.accessMode;
     state.comics = data.comics || [];
     state.libraryLoaded = true;
     state.meta = data.metadata || {};
@@ -2583,6 +2669,7 @@ async function syncLibraryRoot(root) {
     state.libraryRoot = data.libraryRoot || "";
     state.libraryRoots = data.libraryRoots || [];
     state.rootModes = data.rootModes || {};
+    state.accessMode = data.accessMode === "lan" ? "lan" : state.accessMode;
     state.comics = data.comics || [];
     state.libraryLoaded = true;
     state.meta = data.metadata || {};
@@ -3455,7 +3542,9 @@ elements.themeToggle.addEventListener("click", () => {
 
 window.addEventListener("resize", () => {
   alignSettingsPanel();
+  syncReaderTopbarHeight();
   if (state.view === "detail") renderDetail();
+  if (state.view === "library") renderLibrary();
 });
 
 window.addEventListener("hashchange", syncViewFromHash);

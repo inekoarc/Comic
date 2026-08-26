@@ -5,6 +5,7 @@ using System.Net;
 using System.Reflection;
 using System.Threading;
 using System.Windows.Forms;
+using System.Text.RegularExpressions;
 
 [assembly: AssemblyTitle("Comic Launcher")]
 [assembly: AssemblyDescription("Windows launcher for the local comic library")]
@@ -67,7 +68,7 @@ internal static class ComicLauncher
             CreateNoWindow = true,
             WindowStyle = ProcessWindowStyle.Hidden
         };
-        startInfo.EnvironmentVariables["HOST"] = "127.0.0.1";
+        startInfo.EnvironmentVariables["HOST"] = ReadAccessMode(projectDirectory) == "lan" ? "0.0.0.0" : "127.0.0.1";
         startInfo.EnvironmentVariables["PORT"] = Port.ToString();
 
         try
@@ -81,6 +82,22 @@ internal static class ComicLauncher
         catch (System.ComponentModel.Win32Exception)
         {
             throw new InvalidOperationException("未找到 Node.js。请先安装 Node.js，或将 node.exe 放到项目根目录。");
+        }
+    }
+
+    private static string ReadAccessMode(string projectDirectory)
+    {
+        try
+        {
+            string configFile = Path.Combine(projectDirectory, "data", "config.json");
+            if (!File.Exists(configFile)) return "local";
+            string configText = File.ReadAllText(configFile);
+            Match match = Regex.Match(configText, "\"accessMode\"\\s*:\\s*\"(?<mode>[^\"]+)\"");
+            return match.Success && match.Groups["mode"].Value == "lan" ? "lan" : "local";
+        }
+        catch
+        {
+            return "local";
         }
     }
 

@@ -6,7 +6,7 @@ const { createReadStream } = require("node:fs");
 const { execFile, spawn } = require("node:child_process");
 
 const PORT = Number(process.env.PORT || 9000);
-const HOST = process.env.HOST || "0.0.0.0";
+const HOST = process.env.HOST || "";
 const ROOT = __dirname;
 const DATA_DIR = path.join(ROOT, "data");
 const CONFIG_FILE = path.join(DATA_DIR, "config.json");
@@ -117,6 +117,10 @@ function normalizeRootModes(value, roots, fallbackMode = "library") {
   }));
 }
 
+function normalizeAccessMode(value) {
+  return value === "lan" ? "lan" : "local";
+}
+
 async function getConfig() {
   const config = await readJson(CONFIG_FILE, { libraryRoots: [] });
   const libraryRoots = normalizeRoots(config.libraryRoots?.length ? config.libraryRoots : config.libraryRoot);
@@ -126,17 +130,24 @@ async function getConfig() {
       .map(([category, comicId]) => [String(category).trim(), String(comicId).trim()])
       .filter(([category, comicId]) => category && comicId))
     : {};
-  return { libraryRoots, libraryRoot: libraryRoots[0] || "", rootModes, categoryCovers };
+  return {
+    libraryRoots,
+    libraryRoot: libraryRoots[0] || "",
+    rootModes,
+    categoryCovers,
+    accessMode: normalizeAccessMode(config.accessMode)
+  };
 }
 
-async function saveConfig(libraryRoots, categoryCovers, rootModes) {
+async function saveConfig(libraryRoots, categoryCovers, rootModes, accessMode) {
   const current = await getConfig();
   const normalizedRoots = normalizeRoots(libraryRoots);
   await writeJson(CONFIG_FILE, {
     libraryRoots: normalizedRoots,
     libraryRoot: normalizedRoots[0] || "",
     rootModes: normalizeRootModes(rootModes ?? current.rootModes, normalizedRoots),
-    categoryCovers: categoryCovers ?? current.categoryCovers
+    categoryCovers: categoryCovers ?? current.categoryCovers,
+    accessMode: normalizeAccessMode(accessMode ?? current.accessMode)
   });
 }
 
@@ -1001,8 +1012,8 @@ async function generateThumbnail(filePath, width) {
 
 async function handleApi(req, res, url) {
   if (req.method === "GET" && url.pathname === "/api/config") {
-    const { libraryRoots, libraryRoot, rootModes, categoryCovers } = await getConfig();
-    sendJson(res, 200, { libraryRoots, libraryRoot, rootModes, categoryCovers });
+    const { libraryRoots, libraryRoot, rootModes, categoryCovers, accessMode } = await getConfig();
+    sendJson(res, 200, { libraryRoots, libraryRoot, rootModes, categoryCovers, accessMode });
     return;
   }
 
@@ -1013,8 +1024,8 @@ async function handleApi(req, res, url) {
         .map(([category, comicId]) => [String(category).trim(), String(comicId).trim()])
         .filter(([category, comicId]) => category && comicId))
       : {};
-    const { libraryRoots, rootModes } = await getConfig();
-    await saveConfig(libraryRoots, categoryCovers, rootModes);
+    const { libraryRoots, rootModes, accessMode } = await getConfig();
+    await saveConfig(libraryRoots, categoryCovers, rootModes, accessMode);
     sendJson(res, 200, { categoryCovers });
     return;
   }
@@ -1045,21 +1056,24 @@ async function handleApi(req, res, url) {
 
     const postedModes = normalizeRootModes(body.rootModes, nextRoots, body.defaultRootMode || "category");
     const nextRootModes = Object.fromEntries(nextRoots.map((root) => [root, current.rootModes[root] || postedModes[root] || "category"]));
-    await saveConfig(nextRoots, current.categoryCovers, nextRootModes);
+    const nextAccessMode = Object.prototype.hasOwnProperty.call(body, "accessMode")
+      ? normalizeAccessMode(body.accessMode)
+      : current.accessMode;
+    await saveConfig(nextRoots, current.categoryCovers, nextRootModes, nextAccessMode);
     if (nextRoots.length) {
       refreshIndex(nextRoots, nextRootModes).catch((error) => console.error("Background scan failed:", error.message));
     } else {
       await saveIndex({ version: INDEX_VERSION, libraryRoot: "", libraryRoots: [], rootModes: {}, rootSignatures: {}, scannedAt: new Date().toISOString(), comics: [] });
     }
-    sendJson(res, 200, { libraryRoots: nextRoots, libraryRoot: nextRoots[0] || "", rootModes: nextRootModes });
+    sendJson(res, 200, { libraryRoots: nextRoots, libraryRoot: nextRoots[0] || "", rootModes: nextRootModes, accessMode: nextAccessMode });
     return;
   }
 
   if (req.method === "POST" && url.pathname === "/api/sync") {
     const body = await readRequestBody(req);
-    const { libraryRoots, rootModes } = await getConfig();
+    const { libraryRoots, rootModes, accessMode } = await getConfig();
     if (!libraryRoots.length) {
-      sendJson(res, 200, { libraryRoots: [], rootModes: {}, comics: [], metadata: await getMetadata(), scanning: false });
+      sendJson(res, 200, { libraryRoots: [], rootModes: {}, accessMode, comics: [], metadata: await getMetadata(), scanning: false });
       return;
     }
     const requestedRoot = typeof body.root === "string" ? normalizeRoots([body.root])[0] : "";
@@ -1077,6 +1091,7 @@ async function handleApi(req, res, url) {
         libraryRoots,
         libraryRoot: libraryRoots[0] || "",
         rootModes,
+        accessMode,
         comics: cached.comics.map(publicComic),
         metadata: await getMetadata(),
         scannedAt: cached.scannedAt,
@@ -1090,6 +1105,7 @@ async function handleApi(req, res, url) {
       libraryRoots,
       libraryRoot: libraryRoots[0] || "",
       rootModes,
+      accessMode,
       comics: index.comics.map(publicComic),
       metadata: await getMetadata(),
       scannedAt: index.scannedAt,
@@ -1105,9 +1121,9 @@ async function handleApi(req, res, url) {
   }
 
   if (req.method === "GET" && url.pathname === "/api/library") {
-    const { libraryRoots, libraryRoot, rootModes, categoryCovers } = await getConfig();
+    const { libraryRoots, libraryRoot, rootModes, categoryCovers, accessMode } = await getConfig();
     if (!libraryRoots.length) {
-      sendJson(res, 200, { libraryRoot: "", libraryRoots: [], rootModes: {}, categoryCovers, comics: [], metadata: await getMetadata(), scanning: false });
+      sendJson(res, 200, { libraryRoot: "", libraryRoots: [], rootModes: {}, categoryCovers, accessMode, comics: [], metadata: await getMetadata(), scanning: false });
       return;
     }
     const refresh = url.searchParams.get("refresh") === "1";
@@ -1117,6 +1133,7 @@ async function handleApi(req, res, url) {
       libraryRoots,
       rootModes,
       categoryCovers,
+      accessMode,
       comics: index.comics.map(publicComic),
       metadata: await getMetadata(),
       scannedAt: index.scannedAt,
@@ -1304,7 +1321,7 @@ async function handleApi(req, res, url) {
       Object.entries(config.categoryCovers).map(([category, comicId]) => [category, comicId === comic.id ? nextId : comicId])
     );
     if (Object.values(config.categoryCovers).includes(comic.id)) {
-      await saveConfig(config.libraryRoots, categoryCovers, config.rootModes);
+      await saveConfig(config.libraryRoots, categoryCovers, config.rootModes, config.accessMode);
     }
     sendJson(res, 200, {
       moved: true,
@@ -1389,7 +1406,7 @@ async function handleApi(req, res, url) {
       Object.entries(config.categoryCovers).filter(([, comicId]) => comicId !== id)
     );
     if (Object.keys(categoryCovers).length !== Object.keys(config.categoryCovers).length) {
-      await saveConfig(config.libraryRoots, categoryCovers, config.rootModes);
+      await saveConfig(config.libraryRoots, categoryCovers, config.rootModes, config.accessMode);
     }
     sendJson(res, 200, { deleted: true, id });
     return;
@@ -1482,7 +1499,7 @@ async function serveStatic(req, res, url) {
 
 const server = http.createServer(async (req, res) => {
   try {
-    const url = new URL(req.url, `http://${req.headers.host || `${HOST}:${PORT}`}`);
+    const url = new URL(req.url, `http://${req.headers.host || `127.0.0.1:${PORT}`}`);
     if (url.pathname.startsWith("/api/")) {
       await handleApi(req, res, url);
     } else {
@@ -1494,11 +1511,18 @@ const server = http.createServer(async (req, res) => {
 });
 
 if (require.main === module) {
-  server.listen(PORT, HOST, () => {
-    console.log(`Comic server listening on http://${HOST}:${PORT}`);
-    if (HOST === "0.0.0.0") {
-      console.log(`Local access: http://127.0.0.1:${PORT}`);
-    }
+  (async () => {
+    const config = await getConfig();
+    const listenHost = HOST || (config.accessMode === "lan" ? "0.0.0.0" : "127.0.0.1");
+    server.listen(PORT, listenHost, () => {
+      console.log(`Comic server listening on http://${listenHost}:${PORT}`);
+      if (listenHost === "0.0.0.0") {
+        console.log(`Local access: http://127.0.0.1:${PORT}`);
+      }
+    });
+  })().catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
   });
 }
 
