@@ -18,7 +18,9 @@ $arguments = @(
     "/target:winexe"
     "/optimize+"
     "/reference:System.dll"
+    "/reference:System.Drawing.dll"
     "/reference:System.Windows.Forms.dll"
+    "/reference:System.Web.Extensions.dll"
     "/out:$output"
 )
 if (Test-Path $icon) {

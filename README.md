@@ -1,6 +1,6 @@
 # 漫画管理器
 
-一个本地漫画库管理和阅读工具。服务端扫描本机漫画文件夹，前端提供首页、漫画库、排行榜、分类、详情页、合集页和阅读器。评分、标签、观看次数、简介、分类封面等用户数据会保存到项目内的 `data/metadata.json` 和 `data/config.json`。
+一个本地漫画库管理和阅读工具。服务端扫描本机漫画文件夹，前端提供首页、漫画库、排行榜、分类、详情页、合集页和阅读器。漫画索引与评分、标签、观看次数、简介等用户数据保存在本地 SQLite 数据库中，目录和启动配置保存在 `data/config.json`。
 
 ## 复刻与启动
 
@@ -29,17 +29,18 @@ npm start
 http://127.0.0.1:9000
 ```
 
-Windows 下也可以双击 `ComicLauncher.exe` 启动，详见 [LAUNCHER.md](LAUNCHER.md)。
+Windows 下推荐双击 `ComicLauncher.exe` 启动。它提供系统托盘、服务启停、局域网与端口配置、日志管理、开机自启和资源监控，详见 [LAUNCHER.md](LAUNCHER.md)。
 
 ### 常见问题
 
 如果提示 `EADDRINUSE: address already in use 127.0.0.1:9000`，说明 9000 端口已经有一个漫画管理器或其他程序在运行。关闭旧进程后重新启动即可。
 
-默认使用“本机模式”，只允许当前电脑访问。需要手机或局域网内其他设备访问时，在启动项目前编辑 `data/config.json`：
+默认使用“本机模式”，只允许当前电脑访问。Windows 控制面板可即时切换访问模式和端口；手动启动时也可以在启动前编辑 `data/config.json`：
 
 ```json
 {
-  "accessMode": "lan"
+  "accessMode": "lan",
+  "port": 9000
 }
 ```
 
@@ -48,6 +49,34 @@ Windows 下也可以双击 `ComicLauncher.exe` 启动，详见 [LAUNCHER.md](LAU
 ```text
 http://192.168.x.x:9000
 ```
+
+局域网访问采用只读模式：手机和其他设备可以浏览、搜索和阅读漫画，但不能修改目录、元数据或分类封面，也不能同步、移动、删页、删除漫画或打开本机文件管理器。完整管理功能仅在本机通过 `127.0.0.1` 或 `localhost` 访问时启用。
+
+### 公网穿透
+
+公网访问必须显式开启并列出穿透服务使用的公网 IP 或域名：
+
+```json
+{
+  "accessMode": "lan",
+  "port": 9000,
+  "publicAccess": {
+    "enabled": true,
+    "allowedHosts": [
+      "134.175.69.232",
+      "comic.example.com"
+    ]
+  }
+}
+```
+
+修改后重启服务。穿透工具必须保留原始 `Host` 请求头；不要把它重写成 `localhost`。只有 `allowedHosts` 中的精确主机名或 IP 才会被接受，端口不用填写。公网 Host 无论从哪个本机地址回源都强制采用只读权限，不能同步、修改、移动或删除数据。
+
+服务首次启动会在 `data/config.json` 生成随机 `managementToken`。本机网页会通过仅限本机的接口取得该令牌，并在每次写操作中校验；令牌不会出现在普通配置接口中。不要公开或提交 `data/config.json`，令牌泄露后应删除该字段并重启以重新生成。
+
+公网 API 使用比局域网更严格的每分钟请求限制和媒体并发限制。放行、越权写入、非法 Host 和触发限流等事件记录在 `data/logs/security-audit.log`。当前公网阅读仍是匿名只读访问，如需限制谁能阅读，应在穿透服务或 HTTPS 反向代理处再配置登录认证。
+
+本机执行删除操作时，文件会移动到对应漫画根目录下的 `.comic-trash` 隔离区，不会立即永久清除。隔离区不会参与漫画扫描，可在确认无须恢复后手动清理。安全审计记录保存在 `data/logs/security-audit.log`。
 
 如果需要临时覆盖设置，也可以手动指定监听地址：
 
@@ -99,10 +128,10 @@ HOST=0.0.0.0 npm start
 
 ## 本地数据
 
-- `data/config.json`：漫画根目录和分类封面配置。
-- `data/metadata.json`：评分、标签、观看次数、简介等用户数据。
-- `data/library-index.json`：扫描生成的漫画索引。
+- `data/config.json`：漫画根目录、分类封面、访问模式和端口配置。
+- `data/comic-library.db`：漫画索引、页列表、评分、标签、观看次数和简介等本地数据。
 - `data/thumbs/`：缩略图缓存。
+- `data/logs/`：Windows 控制面板运行日志。
 - 阅读位置等前端偏好会保存在浏览器本地存储中，不会写入项目数据文件。
 
 以上文件会按本机环境生成，默认不会提交到 Git 仓库。

@@ -16,6 +16,13 @@ const CATEGORY_COVERS_STORAGE_KEY = "comicCategoryCovers";
 const READER_KEY_SPEED_STORAGE_KEY = "comicReaderKeySpeed";
 const READING_PROGRESS_STORAGE_KEY = "comicReadingProgress";
 const HOME_SNAPSHOT_STORAGE_KEY = "comicHomeSnapshot:v2";
+const LIBRARY_SNAPSHOT_STORAGE_KEY = "comicLibrarySnapshot:v4";
+const LIBRARY_SNAPSHOT_DB_NAME = "comicLibraryCache";
+const LIBRARY_SNAPSHOT_DB_VERSION = 3;
+const LIBRARY_INITIAL_BATCH_SIZE = 300;
+const LIBRARY_BATCH_SIZE = 1000;
+const LIBRARY_BATCH_CONCURRENCY = 3;
+const LIBRARY_LOCAL_SNAPSHOT_LIMIT = 180;
 const HOME_RANDOM_SEED = `${Date.now()}:${Math.random().toString(36).slice(2)}`;
 
 function readSavedLibraryView() {
@@ -27,6 +34,8 @@ function readSavedLibraryView() {
 }
 
 const savedLibraryView = readSavedLibraryView();
+const browserHost = String(location.hostname || "").replace(/^\[|\]$/g, "").toLowerCase();
+const browserCanManage = browserHost === "localhost" || browserHost === "127.0.0.1" || browserHost === "::1";
 
 function readSavedSelectedComicId() {
   try {
@@ -68,6 +77,15 @@ function readSavedReadingProgress() {
   }
 }
 
+function readSavedLibrarySnapshot() {
+  try {
+    const snapshot = JSON.parse(localStorage.getItem(LIBRARY_SNAPSHOT_STORAGE_KEY) || "null");
+    return snapshot && Array.isArray(snapshot.comics) ? snapshot : null;
+  } catch {
+    return null;
+  }
+}
+
 const state = {
   comics: [],
   selectedComicId: readSavedSelectedComicId(),
@@ -104,13 +122,19 @@ const state = {
   libraryRoots: [],
   rootModes: {},
   accessMode: "local",
+  canManage: browserCanManage,
+  managementToken: "",
   libraryLoaded: false,
+  libraryRevision: 0,
+  libraryTotal: 0,
+  libraryCatalogComplete: false,
   categoryCovers: readSavedCategoryCovers(),
   readingProgress: readSavedReadingProgress(),
   categoryCoverEditor: "",
   search: "",
   view: "home",
-  openingComicFolderId: ""
+  openingComicFolderId: "",
+  libraryDataSignature: ""
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -194,6 +218,14 @@ const elements = {
   themeToggle: $("#themeToggle")
 };
 
+function syncManagementMode() {
+  document.body.classList.toggle("read-only-client", !state.canManage);
+  if (elements.settingsToggle) elements.settingsToggle.hidden = !state.canManage;
+  if (!state.canManage && elements.libraryConfig) elements.libraryConfig.hidden = true;
+}
+
+syncManagementMode();
+
 let autoTimer = null;
 let autoFrame = null;
 let autoLastTime = 0;
@@ -209,6 +241,8 @@ let readerKeyboardScrollLastTime = 0;
 let libraryPageBeforeSearch = state.libraryPage;
 let libraryReturnScrollPosition = null;
 let reloadLibraryAfterBackgroundSync = false;
+let librarySnapshotWriteHandle = 0;
+const responseEtags = new Map();
 let homeRerollVersion = 0;
 let dataVersion = 0;
 const homeCategorySeeds = new Map();
@@ -229,8 +263,9 @@ const derivedCache = {
   fullCollectionMapVersion: -1,
   fullCollectionMap: new Map(),
   collectionVersion: -1,
-  collectionSignature: "",
-  collectionItems: [],
+  collectionItemsBySignature: new Map(),
+  searchTextVersion: -1,
+  searchTextMap: new Map(),
   homeVersion: -1,
   homeSeed: "",
   homeHtml: ""
@@ -238,6 +273,8 @@ const derivedCache = {
 
 function invalidateDerivedCache() {
   dataVersion += 1;
+  derivedCache.collectionItemsBySignature.clear();
+  derivedCache.searchTextMap.clear();
 }
 
 function escapeHTML(value) {
@@ -249,17 +286,63 @@ function escapeHTML(value) {
     .replaceAll("'", "&#039;");
 }
 
+function setHTML(element, html) {
+  if (!element || element.innerHTML === html) return;
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  const keyFor = (node) => node.dataset.comicId
+    ? `comic:${node.dataset.comicId}`
+    : node.dataset.collectionKey
+      ? `collection:${node.dataset.collectionKey}`
+      : "";
+  const currentCards = new Map(
+    [...element.querySelectorAll("[data-comic-id], [data-collection-key]")]
+      .map((node) => [keyFor(node), node])
+      .filter(([key]) => key)
+  );
+  template.content.querySelectorAll("[data-comic-id], [data-collection-key]").forEach((nextNode) => {
+    const currentNode = currentCards.get(keyFor(nextNode));
+    if (currentNode && currentNode.outerHTML === nextNode.outerHTML) nextNode.replaceWith(currentNode);
+  });
+  element.replaceChildren(template.content);
+}
+
 async function api(path, options = {}) {
   const timeoutMs = options.timeoutMs || 0;
   const controller = timeoutMs ? new AbortController() : null;
   const timeoutId = timeoutMs ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  const headers = { ...(options.headers || {}) };
+  if (options.body && !headers["content-type"]) headers["content-type"] = "application/json";
+  const method = String(options.method || "GET").toUpperCase();
+  if (state.canManage && (method !== "GET" || path.includes("refresh=1"))) {
+    if (!state.managementToken) {
+      const tokenResponse = await fetch("/api/admin/management-token", {
+        cache: "no-store",
+        credentials: "same-origin"
+      });
+      const tokenData = await tokenResponse.json();
+      if (!tokenResponse.ok || !tokenData.token) {
+        const error = new Error(tokenData.error || "无法取得本机管理令牌");
+        error.status = tokenResponse.status;
+        throw error;
+      }
+      state.managementToken = tokenData.token;
+    }
+    headers["x-comic-management-token"] = state.managementToken;
+  }
+  if (method === "GET" && responseEtags.has(path) && !headers["if-none-match"]) {
+    headers["if-none-match"] = responseEtags.get(path);
+  }
   const response = await fetch(path, {
-    headers: { "content-type": "application/json" },
+    ...options,
+    headers,
     signal: controller?.signal,
-    ...options
   }).finally(() => {
     if (timeoutId) clearTimeout(timeoutId);
   });
+  const responseEtag = response.headers.get("etag");
+  if (method === "GET" && responseEtag) responseEtags.set(path, responseEtag);
+  if (response.status === 304) return { notModified: true };
   const data = await response.json();
   if (!response.ok) {
     const error = new Error(data.error || "请求失败");
@@ -268,6 +351,174 @@ async function api(path, options = {}) {
     throw error;
   }
   return data;
+}
+
+function libraryDataSignature(data) {
+  const comics = Array.isArray(data?.comics) ? data.comics : [];
+  const metadata = data?.metadata && typeof data.metadata === "object" ? data.metadata : {};
+  if (Number(data?.revision) > 0 && !data?.partial) {
+    return JSON.stringify({
+      revision: Number(data.revision),
+      roots: data?.libraryRoots || [],
+      rootModes: data?.rootModes || {}
+    });
+  }
+  return JSON.stringify({
+    roots: data?.libraryRoots || [],
+    rootModes: data?.rootModes || {},
+    comics: comics.map((comic) => [
+      comic.id,
+      comic.updatedAt || "",
+      comic.pageCount || 0,
+      comic.category || "",
+      comic.rank || 0
+    ]),
+    metadata: Object.entries(metadata).map(([id, meta]) => [
+      id,
+      Number(meta?.rating) || 0,
+      Number(meta?.views) || 0,
+      Array.isArray(meta?.tags) ? meta.tags.join("\u0001") : "",
+      meta?.description || ""
+    ])
+  });
+}
+
+function librarySnapshotFromData(data) {
+  return {
+    libraryRoot: data.libraryRoot || "",
+    libraryRoots: data.libraryRoots || (data.libraryRoot ? [data.libraryRoot] : []),
+    rootModes: data.rootModes || {},
+    accessMode: data.accessMode === "lan" ? "lan" : "local",
+    categoryCovers: data.categoryCovers || {},
+    comics: Array.isArray(data.comics) ? data.comics.map((comic) => {
+      const { pages, ...summary } = comic;
+      return summary;
+    }) : [],
+    metadata: data.metadata || {},
+    scannedAt: data.scannedAt || "",
+    revision: Math.max(0, Number(data.revision) || 0),
+    total: Math.max(0, Number(data.total) || data.comics?.length || 0),
+    complete: data.complete !== false && !data.partial
+  };
+}
+
+function openLibrarySnapshotDatabase() {
+  if (!window.indexedDB) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const request = indexedDB.open(LIBRARY_SNAPSHOT_DB_NAME, LIBRARY_SNAPSHOT_DB_VERSION);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (db.objectStoreNames.contains("snapshots")) db.deleteObjectStore("snapshots");
+      db.createObjectStore("snapshots");
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => resolve(null);
+  });
+}
+
+async function readIndexedLibrarySnapshot() {
+  const db = await openLibrarySnapshotDatabase();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    const request = db.transaction("snapshots", "readonly").objectStore("snapshots").get("library");
+    request.onsuccess = () => resolve(request.result || null);
+    request.onerror = () => resolve(null);
+  });
+}
+
+async function writeIndexedLibrarySnapshot(snapshot) {
+  const db = await openLibrarySnapshotDatabase();
+  if (!db) return;
+  await new Promise((resolve) => {
+    const transaction = db.transaction("snapshots", "readwrite");
+    transaction.objectStore("snapshots").put(snapshot, "library");
+    transaction.oncomplete = resolve;
+    transaction.onerror = resolve;
+    transaction.onabort = resolve;
+  });
+}
+
+function saveLibrarySnapshot(data) {
+  const snapshot = librarySnapshotFromData(data);
+  if (!snapshot.comics.length) return;
+  const localComics = [...snapshot.comics]
+    .sort((a, b) => compareComicsByUpdated(a, b))
+    .slice(0, LIBRARY_LOCAL_SNAPSHOT_LIMIT);
+  const localIds = new Set(localComics.map((comic) => comic.id));
+  const localSnapshot = {
+    ...snapshot,
+    comics: localComics,
+    metadata: Object.fromEntries(Object.entries(snapshot.metadata).filter(([id]) => localIds.has(id))),
+    complete: snapshot.complete && snapshot.comics.length <= LIBRARY_LOCAL_SNAPSHOT_LIMIT
+  };
+  try {
+    localStorage.setItem(LIBRARY_SNAPSHOT_STORAGE_KEY, JSON.stringify(localSnapshot));
+  } catch {
+    // The snapshot is only an instant-start cache; normal server loading still works.
+  }
+  if (!snapshot.complete) return;
+  const write = () => {
+    librarySnapshotWriteHandle = 0;
+    writeIndexedLibrarySnapshot(snapshot);
+  };
+  if (librarySnapshotWriteHandle) {
+    if ("cancelIdleCallback" in window) cancelIdleCallback(librarySnapshotWriteHandle);
+    else clearTimeout(librarySnapshotWriteHandle);
+  }
+  librarySnapshotWriteHandle = "requestIdleCallback" in window
+    ? requestIdleCallback(write, { timeout: 2500 })
+    : setTimeout(write, 250);
+}
+
+function hydrateLibrarySnapshot() {
+  if (state.libraryLoaded) return false;
+  const snapshot = readSavedLibrarySnapshot();
+  if (!snapshot?.comics?.length) return false;
+  state.libraryRoot = snapshot.libraryRoot || "";
+  state.libraryRoots = snapshot.libraryRoots || (state.libraryRoot ? [state.libraryRoot] : []);
+  state.rootModes = snapshot.rootModes || {};
+  state.accessMode = snapshot.accessMode === "lan" ? "lan" : "local";
+  state.comics = snapshot.comics;
+  state.meta = snapshot.metadata || {};
+  state.libraryRevision = Math.max(0, Number(snapshot.revision) || 0);
+  state.libraryTotal = Math.max(snapshot.comics.length, Number(snapshot.total) || 0);
+  state.libraryCatalogComplete = snapshot.complete !== false;
+  state.categoryCovers = Object.keys(snapshot.categoryCovers || {}).length
+    ? snapshot.categoryCovers
+    : state.categoryCovers;
+  state.libraryDataSignature = libraryDataSignature({
+    libraryRoots: state.libraryRoots,
+    rootModes: state.rootModes,
+    comics: state.comics,
+    metadata: state.meta,
+    revision: state.libraryRevision,
+    partial: !state.libraryCatalogComplete
+  });
+  state.libraryLoaded = true;
+  invalidateDerivedCache();
+  return true;
+}
+
+async function hydrateIndexedLibrarySnapshot() {
+  const snapshot = await readIndexedLibrarySnapshot();
+  if (!snapshot?.comics?.length || snapshot.complete === false) return false;
+  if (state.libraryCatalogComplete && state.libraryRevision >= (Number(snapshot.revision) || 0)) return false;
+  state.libraryRoot = snapshot.libraryRoot || "";
+  state.libraryRoots = snapshot.libraryRoots || [];
+  state.rootModes = snapshot.rootModes || {};
+  state.accessMode = snapshot.accessMode === "lan" ? "lan" : "local";
+  state.comics = snapshot.comics;
+  state.meta = snapshot.metadata || {};
+  state.categoryCovers = snapshot.categoryCovers || state.categoryCovers;
+  state.libraryRevision = Math.max(0, Number(snapshot.revision) || 0);
+  state.libraryTotal = Math.max(snapshot.comics.length, Number(snapshot.total) || 0);
+  state.libraryCatalogComplete = true;
+  state.libraryDataSignature = libraryDataSignature({ ...snapshot, partial: false });
+  state.libraryLoaded = true;
+  invalidateDerivedCache();
+  renderRootList();
+  renderAll();
+  return true;
 }
 
 function titleAuthorTags(title) {
@@ -593,10 +844,21 @@ function filteredComicsBase() {
     const matchesTag = state.activeTag === "全部" || meta.tags.includes(state.activeTag);
     if (!matchesTag) return false;
     if (!keyword) return true;
-    const category = comic.category || "未分类";
-    const text = `${comic.title} ${category} ${meta.tags.join(" ")}`.toLowerCase();
-    return text.includes(keyword);
+    return comicSearchText(comic, meta).includes(keyword);
   });
+}
+
+function comicSearchText(comic, meta = getMeta(comic.id)) {
+  if (derivedCache.searchTextVersion !== dataVersion) {
+    derivedCache.searchTextMap.clear();
+    derivedCache.searchTextVersion = dataVersion;
+  }
+  if (!derivedCache.searchTextMap.has(comic.id)) {
+    const category = comic.category || "未分类";
+    const base = comic.searchText || `${comic.title} ${category}`;
+    derivedCache.searchTextMap.set(comic.id, `${base} ${meta.tags.join(" ")}`.toLowerCase());
+  }
+  return derivedCache.searchTextMap.get(comic.id);
 }
 
 function filteredComics() {
@@ -700,6 +962,7 @@ function firstLevelCategoryGroups(comics) {
 }
 
 async function persistCategoryCovers() {
+  if (!state.canManage) return;
   try {
     localStorage.setItem(CATEGORY_COVERS_STORAGE_KEY, JSON.stringify(state.categoryCovers));
     await api("/api/category-covers", {
@@ -745,6 +1008,12 @@ async function pollSyncProgress() {
       setStatus(progress.status || "正在同步本地漫画目录...");
     } else {
       stopBackgroundProgressPolling();
+      setSyncControlsDisabled(false);
+      if (progress.phase === "error") {
+        reloadLibraryAfterBackgroundSync = false;
+        setStatus(progress.error || progress.detail || "同步失败", "error");
+        return progress;
+      }
       if (reloadLibraryAfterBackgroundSync) {
         reloadLibraryAfterBackgroundSync = false;
         await loadLibrary({ preserveScroll: true });
@@ -1023,6 +1292,7 @@ function stripLeadingEventNotes(value) {
 }
 
 function seriesTitleFor(comic) {
+  if (comic?.seriesTitle) return comic.seriesTitle;
   const title = normalizeSeriesText(comic?.title).trim();
   if (!title) return "";
   const cleaned = title
@@ -1094,6 +1364,7 @@ function seriesTitleFor(comic) {
 }
 
 function seriesAuthorKeyFor(comic) {
+  if (comic?.seriesAuthor) return comic.seriesAuthor;
   const title = stripLeadingEventNotes(normalizeSeriesText(comic?.title)).trim();
   const authorText = (() => {
     const first = title.match(/^[【\[]\s*([^\]】]+?)\s*[】\]]\s*/u);
@@ -1204,6 +1475,7 @@ function adaptiveSeriesKeysFor(comics) {
 }
 
 function seriesKeyFor(comic) {
+  if (comic?.seriesKey) return comic.seriesKey;
   return `${seriesAuthorKeyFor(comic)}::${canonicalSeriesTitle(seriesTitleFor(comic))}`;
 }
 
@@ -1291,23 +1563,20 @@ function buildCollectionItems(comics) {
 
 function collectionItemsFor(comics) {
   const signature = comics.map((comic) => comic.id).join("|");
-  if (
-    derivedCache.collectionVersion === dataVersion
-    && derivedCache.collectionSignature === signature
-  ) {
-    return derivedCache.collectionItems;
+  if (derivedCache.collectionVersion !== dataVersion) {
+    derivedCache.collectionItemsBySignature.clear();
+    derivedCache.collectionVersion = dataVersion;
   }
+  if (derivedCache.collectionItemsBySignature.has(signature)) return derivedCache.collectionItemsBySignature.get(signature);
   const items = buildCollectionItems(comics);
-  derivedCache.collectionVersion = dataVersion;
-  derivedCache.collectionSignature = signature;
-  derivedCache.collectionItems = items;
+  derivedCache.collectionItemsBySignature.set(signature, items);
   return items;
 }
 
 function fullCollectionsByKey() {
   if (derivedCache.fullCollectionMapVersion === dataVersion) return derivedCache.fullCollectionMap;
   const map = new Map();
-  buildCollectionItems(state.comics).forEach((item) => {
+  collectionItemsFor(state.comics).forEach((item) => {
     if (item.type === "collection") map.set(item.key, item);
   });
   derivedCache.fullCollectionMapVersion = dataVersion;
@@ -1436,6 +1705,28 @@ function collectionCard(collection) {
 
 function directoryItemCard(item) {
   return item.type === "collection" ? collectionCard(item) : comicCard(item.comic);
+}
+
+function directoryItemCover(item) {
+  const comic = item.type === "collection" ? item.sortComic || item.comics[0] : item.comic;
+  return comic ? coverPreview(comic) : "";
+}
+
+function warmNextCovers(items) {
+  const run = () => {
+    items.slice(0, 6).forEach((item) => {
+      const src = directoryItemCover(item);
+      if (!src) return;
+      const image = new Image();
+      image.decoding = "async";
+      image.src = src;
+    });
+  };
+  if ("requestIdleCallback" in window) {
+    requestIdleCallback(run, { timeout: 1500 });
+  } else {
+    setTimeout(run, 300);
+  }
 }
 
 function pageLabel(src, index) {
@@ -1726,8 +2017,10 @@ function renderHome() {
 function renderLibrary() {
   if (!state.libraryLoaded) {
     elements.resultCount.textContent = "正在加载漫画库...";
-    elements.comicGrid.innerHTML = emptyBlock("正在加载漫画库", "请稍等，正在读取本地索引。");
-    elements.libraryPager.innerHTML = "";
+    setHTML(elements.comicGrid, `<div class="library-skeleton-grid" aria-label="正在加载漫画库">
+      ${Array.from({ length: 10 }, () => `<div class="library-skeleton-card"><span></span><i></i><i></i></div>`).join("")}
+    </div>`);
+    setHTML(elements.libraryPager, "");
     return;
   }
   const list = filteredComics();
@@ -1752,9 +2045,10 @@ function renderLibrary() {
   if (state.view === "library") history.replaceState(null, "", routeHash("library", libraryRouteParams()));
   const start = (state.libraryPage - 1) * pageSize;
   const pageDisplayList = shouldPaginate ? displayList.slice(start, start + pageSize) : displayList;
+  if (shouldPaginate) warmNextCovers(displayList.slice(start + pageSize, start + pageSize + 6));
 
   if (isTagResult || isAllCategory) {
-    elements.comicGrid.innerHTML = pageDisplayList.length ? `
+    setHTML(elements.comicGrid, pageDisplayList.length ? `
       <section class="tag-result-group">
         <div class="library-category-heading library-filter-heading">
           <h2 class="category-breadcrumb">${escapeHTML(isTagResult ? state.activeTag : "全部")}</h2>
@@ -1770,11 +2064,11 @@ function renderLibrary() {
           }).join("")}
         </div>
       </section>
-    ` : emptyBlock("没有匹配结果", "换个关键词、标签或分类试试。");
+    ` : emptyBlock("没有匹配结果", "换个关键词、标签或分类试试。"));
 
-    elements.libraryPager.innerHTML = displayList.length > pageSize
+    setHTML(elements.libraryPager, displayList.length > pageSize
       ? pagerHtml({ current: state.libraryPage, total: totalPages, target: "library" })
-      : "";
+      : "");
     return;
   }
 
@@ -1787,7 +2081,7 @@ function renderLibrary() {
       })
     : [[state.activeCategory, pageDisplayList, list.length]];
 
-  elements.comicGrid.innerHTML = groups.map(([category, items, total]) => `
+  setHTML(elements.comicGrid, groups.map(([category, items, total]) => `
     <section class="library-category-group">
       <div class="library-category-heading">
         <h2 class="category-breadcrumb">${categoryBreadcrumb(category)}</h2>
@@ -1805,11 +2099,11 @@ function renderLibrary() {
         }).join("")}
       </div>
     </section>
-  `).join("") || emptyBlock("没有匹配结果", "换个关键词、标签或分类试试。");
+  `).join("") || emptyBlock("没有匹配结果", "换个关键词、标签或分类试试。"));
 
-  elements.libraryPager.innerHTML = !isAllCategory && displayList.length > pageSize
+  setHTML(elements.libraryPager, !isAllCategory && displayList.length > pageSize
     ? pagerHtml({ current: state.libraryPage, total: totalPages, target: "library" })
-    : "";
+    : "");
 }
 
 function renderRanking() {
@@ -2370,10 +2664,10 @@ async function deleteSelectedComic() {
     stopAutoPlay();
     renderAll();
     navigateToView("library");
-    setStatus(`已永久删除：${comic.title}`, "ok");
+    setStatus(`已移入隔离区：${comic.title}`, "ok");
   } finally {
     elements.confirmDeleteComicButton.disabled = false;
-    elements.confirmDeleteComicButton.textContent = "永久删除";
+    elements.confirmDeleteComicButton.textContent = "移入隔离区";
   }
 }
 
@@ -2396,10 +2690,10 @@ async function deleteSelectedPage() {
     invalidateDerivedCache();
     closeReaderModal(elements.readerDeletePageModal);
     renderReader();
-    setStatus(`已永久删除第 ${deletedPage} 页`, "ok");
+    setStatus(`第 ${deletedPage} 页已移入隔离区`, "ok");
   } finally {
     elements.confirmDeletePageButton.disabled = false;
-    elements.confirmDeletePageButton.textContent = "永久删除此页";
+    elements.confirmDeletePageButton.textContent = "移入隔离区";
   }
 }
 
@@ -2528,26 +2822,43 @@ function openCollection(key) {
   navigateToView("detail", { collection: key });
 }
 
-async function loadLibrary({ refresh = false, preserveScroll = false } = {}) {
-  const scrollPosition = preserveScroll ? captureScrollPosition() : null;
-  const data = await api(refresh ? "/api/library?refresh=1" : "/api/library");
+function preserveLoadedComicPages(comics) {
+  const currentById = new Map(state.comics.map((comic) => [comic.id, comic]));
+  return (comics || []).map((comic) => {
+    const current = currentById.get(comic.id);
+    return current?.pages?.length && !comic.pages?.length ? { ...comic, pages: current.pages } : comic;
+  });
+}
+
+async function applyLibraryData(data, { scrollPosition = null, forceRender = false, complete = !data.partial, persist = true } = {}) {
+  const nextSignature = libraryDataSignature(data);
+  const changed = forceRender || nextSignature !== state.libraryDataSignature || !state.libraryLoaded;
   state.libraryRoot = data.libraryRoot || "";
   state.libraryRoots = data.libraryRoots || (state.libraryRoot ? [state.libraryRoot] : []);
   state.rootModes = data.rootModes || {};
   state.accessMode = data.accessMode === "lan" ? "lan" : "local";
-  state.comics = data.comics || [];
+  if (typeof data.permissions?.canManage === "boolean") state.canManage = data.permissions.canManage;
+  if (!state.canManage) state.managementToken = "";
+  syncManagementMode();
+  if (changed) {
+    state.comics = preserveLoadedComicPages(data.comics || []);
+    state.meta = data.metadata || {};
+    state.libraryDataSignature = nextSignature;
+    invalidateDerivedCache();
+  }
   state.libraryLoaded = true;
-  state.meta = data.metadata || {};
+  state.libraryRevision = Math.max(0, Number(data.revision) || state.libraryRevision || 0);
+  state.libraryTotal = Math.max(state.comics.length, Number(data.total) || 0);
+  state.libraryCatalogComplete = Boolean(complete);
   const serverCategoryCovers = data.categoryCovers && typeof data.categoryCovers === "object"
     ? data.categoryCovers
     : {};
   if (Object.keys(serverCategoryCovers).length) {
     state.categoryCovers = serverCategoryCovers;
     localStorage.setItem(CATEGORY_COVERS_STORAGE_KEY, JSON.stringify(state.categoryCovers));
-  } else if (Object.keys(state.categoryCovers).length) {
+  } else if (state.canManage && Object.keys(state.categoryCovers).length) {
     await persistCategoryCovers();
   }
-  invalidateDerivedCache();
   if (state.activeTag !== "全部" && !allTags().includes(state.activeTag)) state.activeTag = "全部";
   if (state.activeCategory !== "全部" && !categoryPathOptions().includes(state.activeCategory)) state.activeCategory = "全部";
   persistLibraryView();
@@ -2556,18 +2867,108 @@ async function loadLibrary({ refresh = false, preserveScroll = false } = {}) {
     state.selectedComicId = state.comics[0]?.id || "";
     persistSelectedComic();
   }
-  if ((state.view === "detail" || state.view === "reader") && state.selectedComicId) {
+  if (changed && (state.view === "detail" || state.view === "reader") && state.selectedComicId) {
     await ensureComicPages(state.selectedComicId);
   }
   renderRootList();
-  renderAll();
+  if (changed || forceRender) renderAll();
   restoreScrollPosition(scrollPosition);
-  setStatus(state.libraryRoots.length ? `\u5df2\u5bfc\u5165 ${state.libraryRoots.length} \u4e2a\u76ee\u5f55${data.scanning ? "\uff08\u540e\u53f0\u540c\u6b65\u4e2d\uff09" : ""}` : "\u8bf7\u6dfb\u52a0\u76ee\u5f55\u3002", state.libraryRoots.length ? "ok" : "");
-  if (data.scanning) {
-    startBackgroundProgressPolling();
-  } else if (!backgroundProgressTimer) {
-    renderSyncProgress(null);
+  if (state.view === "library") history.replaceState(null, "", routeHash("library", libraryRouteParams()));
+  if (persist && changed) {
+    saveLibrarySnapshot({
+      ...data,
+      categoryCovers: state.categoryCovers,
+      comics: state.comics,
+      metadata: state.meta,
+      total: state.libraryTotal,
+      complete: state.libraryCatalogComplete
+    });
   }
+  return changed;
+}
+
+async function applyLibraryChanges(data, scrollPosition = null) {
+  if (data.reset) return false;
+  const comicsById = new Map(state.comics.map((comic) => [comic.id, comic]));
+  (data.deletedIds || []).forEach((id) => comicsById.delete(id));
+  (data.upserts || []).forEach((comic) => {
+    const current = comicsById.get(comic.id);
+    comicsById.set(comic.id, current?.pages?.length ? { ...comic, pages: current.pages } : comic);
+  });
+  const metadata = { ...state.meta, ...(data.metadataChanges || {}) };
+  [...(data.metadataDeletedIds || []), ...(data.deletedIds || [])].forEach((id) => delete metadata[id]);
+  await applyLibraryData({
+    ...data,
+    comics: [...comicsById.values()],
+    metadata,
+    total: comicsById.size,
+    partial: false
+  }, { scrollPosition, complete: true });
+  return true;
+}
+
+async function loadLibraryChanges(scrollPosition = null) {
+  if (!state.libraryLoaded || !state.libraryCatalogComplete || !state.libraryRevision) return false;
+  const data = await api(`/api/library/changes?since=${state.libraryRevision}`);
+  if (data.notModified) return true;
+  if (data.reset) return false;
+  await applyLibraryChanges(data, scrollPosition);
+  return true;
+}
+
+async function loadLibraryBatches({ refresh = false, scrollPosition = null } = {}) {
+  const firstPath = `/api/library?offset=0&limit=${LIBRARY_INITIAL_BATCH_SIZE}${refresh ? "&refresh=1" : ""}`;
+  const first = await api(firstPath);
+  if (first.notModified && state.libraryLoaded) return state;
+  if (first.notModified) return loadLibraryBatches({ refresh: true, scrollPosition });
+
+  const aggregate = {
+    ...first,
+    comics: [...(first.comics || [])],
+    metadata: { ...(first.metadata || {}) },
+    partial: first.nextOffset !== null
+  };
+  if (!state.libraryCatalogComplete || state.libraryRevision !== Number(first.revision)) {
+    await applyLibraryData(aggregate, {
+      scrollPosition,
+      forceRender: !state.libraryLoaded,
+      complete: first.nextOffset === null
+    });
+  }
+
+  if (first.nextOffset !== null) {
+    const offsets = [];
+    for (let offset = first.nextOffset; offset < first.total; offset += LIBRARY_BATCH_SIZE) offsets.push(offset);
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(LIBRARY_BATCH_CONCURRENCY, offsets.length) }, async () => {
+      while (cursor < offsets.length) {
+        const offset = offsets[cursor++];
+        const batch = await api(`/api/library?offset=${offset}&limit=${LIBRARY_BATCH_SIZE}`);
+        if (batch.notModified) continue;
+        aggregate.comics.push(...(batch.comics || []));
+        Object.assign(aggregate.metadata, batch.metadata || {});
+      }
+    });
+    await Promise.all(workers);
+    const uniqueComics = new Map(aggregate.comics.map((comic) => [comic.id, comic]));
+    aggregate.comics = [...uniqueComics.values()];
+    aggregate.partial = false;
+    aggregate.total = aggregate.comics.length;
+    await applyLibraryData(aggregate, { scrollPosition, complete: true });
+  }
+  return aggregate;
+}
+
+async function loadLibrary({ refresh = false, preserveScroll = false } = {}) {
+  const scrollPosition = preserveScroll ? captureScrollPosition() : null;
+  if (!refresh && await loadLibraryChanges(scrollPosition)) {
+    setStatus(state.libraryRoots.length ? `已导入 ${state.libraryRoots.length} 个目录` : "请添加目录。", state.libraryRoots.length ? "ok" : "");
+    return;
+  }
+  const data = await loadLibraryBatches({ refresh, scrollPosition });
+  setStatus(state.libraryRoots.length ? `已导入 ${state.libraryRoots.length} 个目录${data?.scanning ? "（后台同步中）" : ""}` : "请添加目录。", state.libraryRoots.length ? "ok" : "");
+  if (data?.scanning) startBackgroundProgressPolling();
+  else if (!backgroundProgressTimer) renderSyncProgress(null);
 }
 
 async function addLibraryRoots(libraryRoots) {
@@ -2599,7 +3000,11 @@ async function addLibraryRoots(libraryRoots) {
 async function selectDirectoryAndScan() {
   setStatus("\u6b63\u5728\u6253\u5f00\u76ee\u5f55\u9009\u62e9\u5668...");
   const initial = state.libraryRoot || "";
-  const selected = await api(`/api/select-directory?initial=${encodeURIComponent(initial)}`, { timeoutMs: 120000 });
+  const selected = await api("/api/select-directory", {
+    method: "POST",
+    body: JSON.stringify({ initial }),
+    timeoutMs: 120000
+  });
   const selectedPaths = Array.isArray(selected.paths) ? selected.paths : [selected.path].filter(Boolean);
   if (selected.canceled || !selectedPaths.length) {
     setStatus("\u5df2\u53d6\u6d88\u9009\u62e9\u76ee\u5f55\u3002");
@@ -2615,42 +3020,33 @@ async function syncLibrary() {
     setStatus("请先添加漫画根目录。", "error");
     return;
   }
-  setStatus("正在启动后台同步...");
-  renderSyncProgress({ active: true, percent: 0, label: "准备同步", detail: "正在读取漫画根目录..." });
+  const hasVisibleLibrary = state.libraryLoaded && state.comics.length;
+  setStatus(hasVisibleLibrary ? `正在后台刷新，先显示当前 ${state.comics.length} 本漫画...` : "正在启动后台同步...");
+  renderSyncProgress({
+    active: true,
+    percent: hasVisibleLibrary ? 2 : 0,
+    label: hasVisibleLibrary ? "后台刷新中" : "准备同步",
+    detail: hasVisibleLibrary ? "当前列表保持可用，刷新完成后自动更新。" : "正在读取漫画根目录..."
+  });
   setSyncControlsDisabled(true);
   try {
     const data = await api("/api/sync", { method: "POST" });
-    state.libraryRoot = data.libraryRoot || "";
-    state.libraryRoots = data.libraryRoots || [];
-    state.rootModes = data.rootModes || {};
-    state.accessMode = data.accessMode === "lan" ? "lan" : state.accessMode;
-    state.comics = data.comics || [];
-    state.libraryLoaded = true;
-    state.meta = data.metadata || {};
-    invalidateDerivedCache();
-    const currentComicStillExists = state.comics.some((comic) => comic.id === state.selectedComicId);
-    if (!currentComicStillExists && state.view !== "detail" && state.view !== "reader") {
-      state.selectedComicId = state.comics[0]?.id || "";
-      persistSelectedComic();
-    }
-    if ((state.view === "detail" || state.view === "reader") && state.selectedComicId) {
-      await ensureComicPages(state.selectedComicId);
-    }
-    renderRootList();
-    renderAll();
-    restoreScrollPosition(scrollPosition);
-    if (state.view === "library") history.replaceState(null, "", routeHash("library", libraryRouteParams()));
+    const changed = Array.isArray(data.comics)
+      ? await applyLibraryData(data, { scrollPosition, forceRender: !hasVisibleLibrary })
+      : false;
     if (data.scanning) {
       reloadLibraryAfterBackgroundSync = true;
       startBackgroundProgressPolling();
-      setStatus(`后台同步中，当前先显示 ${state.comics.length} 本漫画`, "ok");
+      setStatus(`后台同步中，当前先显示 ${state.comics.length} 本漫画${changed ? "，列表已更新为缓存数据" : ""}`, "ok");
     } else {
       renderSyncProgress({ active: true, percent: 100, label: "同步完成", detail: `共发现 ${state.comics.length} 本漫画` });
       setStatus(`同步完成：${state.comics.length} 本漫画`, "ok");
       setTimeout(() => renderSyncProgress(null), 1200);
+      setSyncControlsDisabled(false);
     }
-  } finally {
+  } catch (error) {
     setSyncControlsDisabled(false);
+    throw error;
   }
 }
 
@@ -2658,41 +3054,41 @@ async function syncLibraryRoot(root) {
   const scrollPosition = captureScrollPosition();
   if (!root) return syncLibrary();
   const rootName = root.split(/[\\/]+/).filter(Boolean).at(-1) || root;
-  setStatus(`\u6b63\u5728\u5237\u65b0\u76ee\u5f55\uff1a${rootName}`);
-  renderSyncProgress({ active: true, percent: 0, label: "\u51c6\u5907\u5237\u65b0\u76ee\u5f55", detail: rootName });
+  const hasVisibleLibrary = state.libraryLoaded && state.comics.length;
+  setStatus(hasVisibleLibrary ? `正在后台刷新目录：${rootName}` : `\u6b63\u5728\u5237\u65b0\u76ee\u5f55\uff1a${rootName}`);
+  renderSyncProgress({
+    active: true,
+    percent: hasVisibleLibrary ? 2 : 0,
+    label: hasVisibleLibrary ? "目录后台刷新中" : "\u51c6\u5907\u5237\u65b0\u76ee\u5f55",
+    detail: hasVisibleLibrary ? `${rootName} · 当前列表保持可用` : rootName
+  });
   setSyncControlsDisabled(true);
   try {
     const data = await api("/api/sync", {
       method: "POST",
       body: JSON.stringify({ root })
     });
-    state.libraryRoot = data.libraryRoot || "";
-    state.libraryRoots = data.libraryRoots || [];
-    state.rootModes = data.rootModes || {};
-    state.accessMode = data.accessMode === "lan" ? "lan" : state.accessMode;
-    state.comics = data.comics || [];
-    state.libraryLoaded = true;
-    state.meta = data.metadata || {};
-    invalidateDerivedCache();
-    renderRootList();
-    renderAll();
-    restoreScrollPosition(scrollPosition);
-    if (state.view === "library") history.replaceState(null, "", routeHash("library", libraryRouteParams()));
+    const changed = Array.isArray(data.comics)
+      ? await applyLibraryData(data, { scrollPosition, forceRender: !hasVisibleLibrary })
+      : false;
     if (data.scanning) {
       reloadLibraryAfterBackgroundSync = true;
       startBackgroundProgressPolling();
-      setStatus(`\u76ee\u5f55\u540e\u53f0\u5237\u65b0\u4e2d\uff1a${rootName}`, "ok");
+      setStatus(`\u76ee\u5f55\u540e\u53f0\u5237\u65b0\u4e2d\uff1a${rootName}${changed ? "\uff0c\u5df2\u66f4\u65b0\u7f13\u5b58\u5217\u8868" : ""}`, "ok");
     } else {
       renderSyncProgress({ active: true, percent: 100, label: "\u76ee\u5f55\u5237\u65b0\u5b8c\u6210", detail: rootName });
       setStatus(`\u76ee\u5f55\u5237\u65b0\u5b8c\u6210\uff1a${rootName}`, "ok");
       setTimeout(() => renderSyncProgress(null), 1200);
+      setSyncControlsDisabled(false);
     }
-  } finally {
+  } catch (error) {
     setSyncControlsDisabled(false);
+    throw error;
   }
 }
 
 async function persistMeta(id, nextMeta) {
+  if (!state.canManage) return;
   const normalizedMeta = {
     rating: Math.max(0, Math.min(5, Number(nextMeta.rating) || 0)),
     tags: Array.isArray(nextMeta.tags) ? nextMeta.tags : [],
@@ -2709,6 +3105,7 @@ async function persistMeta(id, nextMeta) {
 }
 
 async function incrementViews() {
+  if (!state.canManage) return;
   const comic = getSelectedComic();
   if (!comic) return;
   const meta = getMeta(comic.id);
@@ -3562,8 +3959,12 @@ if (localStorage.getItem("comicTheme") === "dark") {
 }
 syncThemeToggleIcon();
 
+hydrateLibrarySnapshot();
 syncViewFromHash();
-loadLibrary().catch((error) => {
+(async () => {
+  await hydrateIndexedLibrarySnapshot();
+  await loadLibrary();
+})().catch((error) => {
   renderAll();
   setStatus(`本地服务连接失败：${error.message}`, "error");
 });
