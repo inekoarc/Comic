@@ -240,6 +240,7 @@ let readerKeyboardScrollDirection = 0;
 let readerKeyboardScrollLastTime = 0;
 let libraryPageBeforeSearch = state.libraryPage;
 let libraryReturnScrollPosition = null;
+let categoriesReturnScrollPosition = null;
 let reloadLibraryAfterBackgroundSync = false;
 let librarySnapshotWriteHandle = 0;
 const responseEtags = new Map();
@@ -1163,6 +1164,8 @@ function setView(view) {
     }
     if (view === "library" && ["detail", "reader"].includes(previousView) && libraryReturnScrollPosition) {
       restoreScrollPosition(libraryReturnScrollPosition);
+    } else if (view === "categories" && previousView === "library" && categoriesReturnScrollPosition) {
+      restoreScrollPosition(categoriesReturnScrollPosition);
     } else {
       jumpToTop();
     }
@@ -2155,7 +2158,6 @@ function renderCategories() {
     <button class="category-cover-card category-random-card" type="button" data-random-comic>
       <img src="${coverPreview(randomCoverComic)}" alt="随机漫画封面" loading="eager" decoding="async">
       <div class="category-cover-shade"></div>
-      <span class="category-random-mark" aria-hidden="true">↻</span>
       <div class="category-cover-copy">
         <span>从 ${state.comics.length} 部漫画中抽取</span>
         <h2>随机</h2>
@@ -2170,7 +2172,7 @@ function renderCategories() {
       <article class="category-cover-card" data-category-open="${escapeHTML(category)}">
         <img src="${coverPreview(coverComic)}" alt="${escapeHTML(category)} 分类封面" loading="lazy" decoding="async">
         <div class="category-cover-shade"></div>
-        <button class="category-cover-edit" type="button" data-category-cover-edit="${escapeHTML(category)}" title="更换封面" aria-label="更换 ${escapeHTML(category)} 的封面">▣</button>
+        <button class="category-cover-edit" type="button" data-category-cover-edit="${escapeHTML(category)}" title="更换封面" aria-label="更换 ${escapeHTML(category)} 的封面"><span aria-hidden="true">✎</span></button>
         <div class="category-cover-copy">
           <span>${comics.length} 部漫画</span>
           <h2>${escapeHTML(category)}</h2>
@@ -3353,6 +3355,7 @@ elements.categoryBoard.addEventListener("click", async (event) => {
 
   const card = event.target.closest("[data-category-open]");
   if (!card) return;
+  categoriesReturnScrollPosition = captureScrollPosition();
   state.activeCategory = card.dataset.categoryOpen;
   state.activeTag = "全部";
   state.search = "";

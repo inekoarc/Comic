@@ -28,6 +28,7 @@ internal static class ComicLauncher
         using (var mutex = new Mutex(true, "Local\\ComicLibraryControlPanel", out created))
         {
             if (!created) { InstanceSignal.Notify(); return; }
+            Native.EnableHighDpi();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             string root = AppDomain.CurrentDomain.BaseDirectory;
@@ -91,7 +92,7 @@ internal sealed class ComicContext : ApplicationContext
 
     private ContextMenuStrip CreateMenu()
     {
-        var menu = new ContextMenuStrip();
+        var menu = new ContextMenuStrip { Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point) };
         menu.Items.Add("显示 / 隐藏控制面板", null, delegate { if (panel.Visible) HidePanel(); else ShowPanel(); });
         menu.Items.Add("打开漫画库", null, delegate { OpenLibrary(); });
         menu.Items.Add(new ToolStripSeparator());
@@ -166,6 +167,7 @@ internal sealed class PanelForm : Form
     {
         this.root = root; this.config = config; this.service = service;
         Text = "漫画管理器控制面板"; Name = "ComicControlPanel"; StartPosition = FormStartPosition.CenterScreen;
+        AutoScaleMode = AutoScaleMode.Dpi; AutoScaleDimensions = new SizeF(96F, 96F);
         MinimumSize = new Size(760, 540); Size = new Size(900, 650); BackColor = Color.FromArgb(248, 247, 245);
         Font = new Font("Microsoft YaHei UI", 9F); Icon = LoadIcon();
         var shell = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 2, ColumnCount = 1 };
@@ -450,9 +452,18 @@ internal static class Native
 {
     private const int AF_INET = 2, LISTENERS = 3;
     [DllImport("iphlpapi.dll", SetLastError = true)] private static extern uint GetExtendedTcpTable(IntPtr table, ref int size, bool order, int family, int tableClass, uint reserved);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("shcore.dll")] private static extern int SetProcessDpiAwareness(int value);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr handle);
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr handle, int command);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindow(string className, string title);
+    public static void EnableHighDpi()
+    {
+        try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch (EntryPointNotFoundException) { } catch (DllNotFoundException) { }
+        try { if (SetProcessDpiAwareness(2) == 0) return; } catch (EntryPointNotFoundException) { } catch (DllNotFoundException) { }
+        try { SetProcessDPIAware(); } catch { }
+    }
     public static int ListenerPid(int port)
     {
         int size = 0; GetExtendedTcpTable(IntPtr.Zero, ref size, true, AF_INET, LISTENERS, 0); IntPtr memory = Marshal.AllocHGlobal(size);
