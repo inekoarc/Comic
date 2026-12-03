@@ -29,7 +29,7 @@ npm start
 http://127.0.0.1:9000
 ```
 
-Windows 下推荐双击 `ComicLauncher.exe` 启动。它提供系统托盘、服务启停、局域网与端口配置、日志管理、开机自启和资源监控，详见 [LAUNCHER.md](LAUNCHER.md)。
+Windows 下推荐双击 `ComicLauncher.exe` 启动。程序会静默驻留系统托盘，并提供服务启停、局域网与端口配置、日志管理、开机自启和资源监控，详见 [LAUNCHER.md](LAUNCHER.md)。
 
 ### 常见问题
 

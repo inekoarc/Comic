@@ -1146,6 +1146,8 @@ function setView(view) {
   state.view = view;
   document.body.classList.toggle("reader-active", view === "reader");
   document.documentElement.classList.toggle("reader-active-root", view === "reader");
+  document.body.classList.toggle("reader-single-mode", view === "reader" && state.mode === "single");
+  document.documentElement.classList.toggle("reader-single-root", view === "reader" && state.mode === "single");
   if (view !== "reader") stopAutoPlay();
   if (view !== "detail" && view !== "reader") {
     state.selectedCollectionKey = "";
@@ -2419,6 +2421,9 @@ function renderDetail() {
 }
 
 function renderReader() {
+  const singleMode = state.view === "reader" && state.mode === "single";
+  document.body.classList.toggle("reader-single-mode", singleMode);
+  document.documentElement.classList.toggle("reader-single-root", singleMode);
   const comic = getSelectedComic();
 
   elements.deleteComicButton.disabled = !comic;

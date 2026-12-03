@@ -22,12 +22,12 @@ using Microsoft.Win32;
 internal static class ComicLauncher
 {
     [STAThread]
-    private static void Main(string[] args)
+    private static void Main()
     {
         bool created;
         using (var mutex = new Mutex(true, "Local\\ComicLibraryControlPanel", out created))
         {
-            if (!created) { InstanceSignal.Notify(); return; }
+            if (!created) return;
             Native.EnableHighDpi();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
@@ -37,9 +37,7 @@ internal static class ComicLauncher
                 MessageBox.Show("启动器旁边没有找到 server.js。", "漫画管理器", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
-            bool minimized = Array.IndexOf(args, "--minimized") >= 0;
-            bool browser = Array.IndexOf(args, "--no-browser") < 0 && !minimized;
-            Application.Run(new ComicContext(root, minimized, browser));
+            Application.Run(new ComicContext(root));
         }
     }
 }
@@ -52,28 +50,20 @@ internal sealed class ComicContext : ApplicationContext
     private readonly NotifyIcon tray;
     private readonly System.Windows.Forms.Timer clickTimer;
     private ToolStripMenuItem lanItem, autoItem;
-    private EventHandler firstShow;
-    private readonly EventWaitHandle showSignal;
-    private readonly RegisteredWaitHandle showWait;
     private bool exiting;
 
-    public ComicContext(string root, bool minimized, bool browser)
+    public ComicContext(string root)
     {
         config = Config.Load(root);
         service = new ServiceHost(root, config.Port, config.Lan);
         panel = new PanelForm(root, config, service);
-        MainForm = panel;
+        // Keep the panel hidden at startup while retaining a UI-thread handle for service updates.
+        var panelHandle = panel.Handle;
         panel.HideRequested += HidePanel;
         panel.ExitRequested += Exit;
         panel.SettingsChanged += SyncChecks;
         service.Log += panel.AppendLog;
         service.Changed += panel.UpdateStatus;
-        showSignal = new EventWaitHandle(false, EventResetMode.AutoReset, InstanceSignal.Name);
-        showWait = ThreadPool.RegisterWaitForSingleObject(showSignal, delegate
-        {
-            if (!panel.IsDisposed) panel.BeginInvoke(new Action(ShowPanel));
-        }, null, Timeout.Infinite, false);
-
         tray = new NotifyIcon { Icon = IconFor(root), Text = "漫画管理器", Visible = true };
         tray.ContextMenuStrip = CreateMenu();
         clickTimer = new System.Windows.Forms.Timer { Interval = 230 };
@@ -82,12 +72,6 @@ internal sealed class ComicContext : ApplicationContext
         tray.MouseDoubleClick += delegate(object sender, MouseEventArgs e) { if (e.Button == MouseButtons.Left) { clickTimer.Stop(); OpenLibrary(); } };
 
         service.Start();
-        if (!minimized)
-        {
-            firstShow = delegate { Application.Idle -= firstShow; firstShow = null; ShowPanel(); };
-            Application.Idle += firstShow;
-        }
-        if (browser) service.OnReady(OpenLibrary);
     }
 
     private ContextMenuStrip CreateMenu()
@@ -129,23 +113,11 @@ internal sealed class ComicContext : ApplicationContext
             if (panel.IsDisposed) return;
             panel.BeginInvoke(new Action(delegate
             {
-                showWait.Unregister(null);
-                showSignal.Dispose();
                 tray.Dispose();
                 panel.Dispose();
                 ExitThread();
             }));
         });
-    }
-}
-
-internal static class InstanceSignal
-{
-    public const string Name = "Local\\ComicLibraryControlPanel.Show";
-    public static void Notify()
-    {
-        try { using (EventWaitHandle signal = EventWaitHandle.OpenExisting(Name)) signal.Set(); }
-        catch { Native.ShowExisting(); }
     }
 }
 
@@ -166,7 +138,7 @@ internal sealed class PanelForm : Form
     public PanelForm(string root, Config config, ServiceHost service)
     {
         this.root = root; this.config = config; this.service = service;
-        Text = "漫画管理器控制面板"; Name = "ComicControlPanel"; StartPosition = FormStartPosition.CenterScreen;
+        Text = "漫画管理器控制面板"; Name = "ComicControlPanel"; StartPosition = FormStartPosition.CenterScreen; ShowInTaskbar = false;
         AutoScaleMode = AutoScaleMode.Dpi; AutoScaleDimensions = new SizeF(96F, 96F);
         MinimumSize = new Size(760, 540); Size = new Size(900, 650); BackColor = Color.FromArgb(248, 247, 245);
         Font = new Font("Microsoft YaHei UI", 9F); Icon = LoadIcon();
@@ -434,7 +406,7 @@ internal static class AutoStart
     public static bool Enabled
     {
         get { try { using (RegistryKey key = Registry.CurrentUser.OpenSubKey(Key)) return key != null && key.GetValue(Name) != null; } catch { return false; } }
-        set { using (RegistryKey key = Registry.CurrentUser.CreateSubKey(Key)) { if (value) key.SetValue(Name, "\"" + Application.ExecutablePath + "\" --minimized --no-browser"); else key.DeleteValue(Name, false); } }
+        set { using (RegistryKey key = Registry.CurrentUser.CreateSubKey(Key)) { if (value) key.SetValue(Name, "\"" + Application.ExecutablePath + "\""); else key.DeleteValue(Name, false); } }
     }
 }
 
@@ -456,8 +428,6 @@ internal static class Native
     [DllImport("shcore.dll")] private static extern int SetProcessDpiAwareness(int value);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr handle);
-    [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr handle, int command);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindow(string className, string title);
     public static void EnableHighDpi()
     {
         try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch (EntryPointNotFoundException) { } catch (DllNotFoundException) { }
@@ -470,5 +440,4 @@ internal static class Native
         try { if (GetExtendedTcpTable(memory, ref size, true, AF_INET, LISTENERS, 0) != 0) return 0; int count = Marshal.ReadInt32(memory); IntPtr row = IntPtr.Add(memory, 4); for (int i = 0; i < count; i++, row = IntPtr.Add(row, 24)) { int value = Marshal.ReadInt32(row, 8); int local = ((value & 255) << 8) | ((value >> 8) & 255); if (local == port) return Marshal.ReadInt32(row, 20); } } finally { Marshal.FreeHGlobal(memory); }
         return 0;
     }
-    public static void ShowExisting() { IntPtr handle = FindWindow(null, "漫画管理器控制面板"); if (handle != IntPtr.Zero) { ShowWindow(handle, 9); SetForegroundWindow(handle); } }
 }

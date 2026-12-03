@@ -45,6 +45,18 @@ html {
 html.reader-active-root {
   scroll-behavior: auto;
   overflow-x: hidden;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+html.reader-active-root::-webkit-scrollbar {
+  display: none;
+}
+
+html.reader-single-root,
+body.reader-active.reader-single-mode {
+  height: 100%;
+  overflow: hidden;
 }
 
 body {
@@ -2277,15 +2289,19 @@ body.dark .page-thumb h3 {
 .reader-active main {
   width: 100%;
   padding: 0;
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 .reader-active #readerView {
   min-height: 100vh;
   border: 0;
   padding: 0;
-  overflow-x: hidden;
+  overflow-x: clip;
   background: #080808;
+}
+
+.reader-active .slide-reader {
+  margin: 0;
 }
 
 .reader-topbar {
@@ -2857,6 +2873,17 @@ body.dark .page-thumb h3 {
   background: #f4f4f4;
 }
 
+.reader-active .reader-stage,
+.reader-active .reader-topbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.reader-active .reader-stage::-webkit-scrollbar,
+.reader-active .reader-topbar::-webkit-scrollbar {
+  display: none;
+}
+
 .reader-stage img {
   display: block;
   width: var(--image-fit-width, var(--reader-image-width, 100vw));
@@ -2876,14 +2903,28 @@ body.dark .page-thumb h3 {
 }
 
 .reader-stage.mode-single {
-  min-height: 100vh;
+  height: 100vh;
+  height: 100dvh;
+  min-height: 0;
   align-content: center;
   justify-items: center;
+  overflow: hidden;
 }
 
 .reader-stage.mode-single img {
   width: var(--image-fit-width, min(var(--reader-image-width, 100vw), calc(100vw - 20px)));
   height: var(--image-fit-height, auto);
+  max-height: calc(100vh - 20px);
+  max-height: calc(100dvh - 20px);
+}
+
+body.reader-active.reader-single-mode main,
+body.reader-active.reader-single-mode #readerView,
+body.reader-active.reader-single-mode .slide-reader {
+  height: 100vh;
+  height: 100dvh;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .reader-stage.scroll,
